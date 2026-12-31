@@ -40,6 +40,9 @@ struct SessionItem: Identifiable, Codable, Equatable {
     let cwd: String
     let updatedAt: Date
     let macName: String
+    /// From a Windows or Linux PC over the Wi-Fi (PCLink), not from the Mac through iCloud.
+    /// Optional: sessions cached by an earlier version have none.
+    var pc: Bool? = nil
 
     init(record: CKRecord) {
         id = record["pillId"] as? String ?? record.recordID.recordName
@@ -122,7 +125,17 @@ final class PhoneLink {
     /// The first look at iCloud is over (whatever came of it): the intro can end.
     var firstSyncDone = false
     var pings: [PingItem] = []
-    var sessions: [SessionItem] = []
+    /// The Mac's sessions, from iCloud.
+    var macSessions: [SessionItem] = []
+    /// Every session the app shows: the Mac's, and those of a paired PC (PCLink) unless the demo is on.
+    /// Setting it sets the Mac's (the demo and iCloud do); the PC's stay the PC's.
+    var sessions: [SessionItem] {
+        get {
+            let pc = isDemo ? [] : PCLink.shared.sessions
+            return pc.isEmpty ? macSessions : (macSessions + pc).sorted { $0.updatedAt > $1.updatedAt }
+        }
+        set { macSessions = newValue.filter { $0.pc != true } }
+    }
     /// Service Mochi (GitHub, Stripe…) the Mac publishes, by pill ID.
     var services: [String: ServiceSnapshot] = [:]
     /// A service up close (figures, lists, actions), fetched by the Mac when its screen opens.
@@ -164,7 +177,7 @@ final class PhoneLink {
             return
         }
         changeToken = token
-        sessions = cache.sessions
+        macSessions = cache.sessions
         services = cache.services
         serviceDetails = cache.serviceDetails
         turns = cache.turns
@@ -177,8 +190,18 @@ final class PhoneLink {
     func start() async {
         // The fetch starts right away, not after the notification prompt: the
         // intro hides it and should end as soon as everything is there.
-        let authorization = Task {
-            (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+        // On the first launch the setup asks for notifications on its own page (OnboardingView),
+        // where it explains why: until then, only read what was decided.
+        let asks = UserDefaults.standard.bool(forKey: "onboardingDone")
+        let authorization = Task { () -> Bool? in
+            if asks {
+                return (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+            }
+            switch await UNUserNotificationCenter.current().notificationSettings().authorizationStatus {
+            case .authorized, .provisional, .ephemeral: return true
+            case .denied: return false
+            default: return nil
+            }
         }
         await refresh()
         notificationsAllowed = await authorization.value
@@ -321,7 +344,7 @@ final class PhoneLink {
                     macMochis = nil
                 }
                 for deletion in changes.deletions where deletion.recordType == "Session" {
-                    sessions.removeAll { "session-\($0.id)" == deletion.recordID.recordName }
+                    macSessions.removeAll { "session-\($0.id)" == deletion.recordID.recordName }
                     pageGotNew = true
                 }
                 for deletion in changes.deletions where deletion.recordType == TurnSnapshot.recordType {
@@ -352,7 +375,7 @@ final class PhoneLink {
                 }
                 ZoneCache(
                     tokenData: tokenData,
-                    sessions: sessions,
+                    sessions: macSessions,
                     services: services,
                     serviceDetails: serviceDetails,
                     turns: turns,
@@ -383,7 +406,7 @@ final class PhoneLink {
     private func resetZoneCache() {
         changeToken = nil
         ZoneCache.clear()
-        sessions = []
+        macSessions = []
         services = [:]
         serviceDetails = [:]
         turns = [:]
@@ -450,9 +473,9 @@ final class PhoneLink {
             // Services used to come as sessions; they have their own records now.
             guard PillCatalog.isSession(item.id) else { return false }
             if let event = AgentNotifier.event(for: item) { events.append(event) }
-            sessions.removeAll { $0.id == item.id }
-            sessions.append(item)
-            sessions.sort { $0.updatedAt > $1.updatedAt }
+            macSessions.removeAll { $0.id == item.id }
+            macSessions.append(item)
+            macSessions.sort { $0.updatedAt > $1.updatedAt }
             return true
         }
         guard record.recordType == "Ping",
@@ -593,15 +616,23 @@ final class PhoneLink {
     /// only if it is still the same question and the picks are among its choices.
     func answer(fingerprint: String, pillId: String, selections: [[String]]) async -> Bool {
         if isDemo { return await Demo.answer(fingerprint: fingerprint, pillId: pillId, selections: selections, link: self) }
+        if PCLink.shared.owns(fingerprint) {
+            let sent = await PCLink.shared.answer(fingerprint: fingerprint, selections: selections)
+            if !sent { lastPong = PCLink.shared.problem }
+            return sent
+        }
+        // Named after the question: the Mac reads this one record instead of scanning the zone.
         let record = CKRecord(recordType: "Answer",
-                              recordID: CKRecord.ID(recordName: "answer-\(UUID().uuidString)", zoneID: Self.zoneID))
+                              recordID: CKRecord.ID(recordName: PhoneReply.answerName(fingerprint), zoneID: Self.zoneID))
         record["fingerprint"] = fingerprint
         record["pillId"] = pillId
         record["answeredAt"] = Date()
         record["deviceName"] = UIDevice.current.name
         record.encryptedValues["selections"] = QuestionPayload.encodeSelections(selections)
         do {
-            _ = try await database.save(record)
+            // .allKeys: a second tap, or an earlier answer to the same question, is replaced.
+            let (saved, _) = try await database.modifyRecords(saving: [record], deleting: [], savePolicy: .allKeys)
+            if case .failure(let error)? = saved[record.recordID] { throw error }
             return true
         } catch {
             lastPong = "Answer failed: \(error.localizedDescription)"
@@ -749,26 +780,51 @@ final class PhoneLink {
         if isDemo {
             return await Demo.decide(decision, fingerprint: fingerprint, pillId: pillId, summary: summary, link: self)
         }
+        // A request of the PC goes back over the Wi-Fi.
+        if PCLink.shared.owns(fingerprint) {
+            guard PCLink.shared.decide(decision, fingerprint: fingerprint) else {
+                lastPong = PCLink.shared.problem
+                return false
+            }
+            logDecision(decision, pillId: pillId, summary: summary)
+            return true
+        }
+        // Named after the request: the Mac reads this one record instead of scanning the zone.
         let record = CKRecord(recordType: "Decision",
-                              recordID: CKRecord.ID(recordName: "decision-\(UUID().uuidString)", zoneID: Self.zoneID))
+                              recordID: CKRecord.ID(recordName: PhoneReply.decisionName(fingerprint), zoneID: Self.zoneID))
         record["fingerprint"] = fingerprint
         record["pillId"] = pillId
         record["decision"] = decision.rawValue
         record["decidedAt"] = Date()
         record["deviceName"] = UIDevice.current.name
         do {
-            _ = try await database.save(record)
-            history.insert(DecisionLog(decision: decision, pillId: pillId, summary: summary, date: .now), at: 0)
-            history = Array(history.prefix(50))
-            DecisionLog.save(history)
-            recordJournal()
-            // A few decisions sent from the phone: a good moment to ask for a review (ReviewPolicy).
-            if ReviewPolicy.note(needed: ReviewPolicy.phoneMoments) { askForAppReview = true }
+            // .allKeys: a second tap, or a decision left from the same command earlier, is replaced.
+            let (saved, _) = try await database.modifyRecords(saving: [record], deleting: [], savePolicy: .allKeys)
+            if case .failure(let error)? = saved[record.recordID] { throw error }
+            logDecision(decision, pillId: pillId, summary: summary)
             return true
         } catch {
             lastPong = "Decision failed: \(error.localizedDescription)"
             return false
         }
+    }
+
+    private func logDecision(_ decision: Decision, pillId: String, summary: String) {
+        history.insert(DecisionLog(decision: decision, pillId: pillId, summary: summary, date: .now), at: 0)
+        history = Array(history.prefix(50))
+        DecisionLog.save(history)
+        recordJournal()
+        // A few decisions sent from the phone: a good moment to ask for a review (ReviewPolicy).
+        if ReviewPolicy.note(needed: ReviewPolicy.phoneMoments) { askForAppReview = true }
+    }
+
+    /// The PC's sessions changed (PCLink): what follows the sessions follows them too.
+    func pcSessionsChanged() {
+        guard !isDemo else { return }
+        BotanBridge.shared.sessionsChanged()
+        LiveActivityLink.shared.sessionsChanged(sessions)
+        sharePendingApprovals()
+        updateWidgets()
     }
 
     /// Allow from the Live Activity or a notification, without opening the app

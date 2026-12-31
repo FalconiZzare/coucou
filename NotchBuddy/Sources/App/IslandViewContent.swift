@@ -833,11 +833,18 @@ private func openSessionApp(_ task: AgentTask?) {
     }
 }
 
-/// Brings the Claude desktop app forward (or launches it) — target of the Claude Desktop pill.
+/// Opens the Claude desktop app on the active Claude Code session — target of the Claude Desktop pill.
 private let claudeDesktopBundleId = "com.anthropic.claudefordesktop"
 
 private func openClaudeDesktopApp() {
-    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: claudeDesktopBundleId) {
+    // Deep-link to the most recently active Claude Code session (the app's own
+    // "Continue Last Claude Code Session" action) so the button lands in that
+    // session, not wherever the app window was last left. Opening the claude://
+    // URL also launches or foregrounds the app, so it replaces the plain raise.
+    guard NSWorkspace.shared.urlForApplication(withBundleIdentifier: claudeDesktopBundleId) != nil else { return }
+    if let deepLink = URL(string: "claude://code/continue?session=last&source=desktop_action") {
+        NSWorkspace.shared.open(deepLink)
+    } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: claudeDesktopBundleId) {
         NSWorkspace.shared.openApplication(at: url, configuration: .init(), completionHandler: nil)
     }
 }
@@ -1221,14 +1228,11 @@ struct ChooseView: View {
         ZStack(alignment: .leading) {
             CardBackground(wash: nil)
             VStack(alignment: .leading, spacing: 8) {
-                let fileName = state.droppedFile?.name ?? "file"
+                let fileName = state.droppedFile?.label ?? "file"
                 Text(String(format: String(localized: "file.ready %@"), fileName))
                     .font(.system(size: 14, weight: .semibold))
                 Text("What do you want to do with it?").font(.system(size: 12.5)).foregroundColor(Color(hex: "#9398A1"))
-                HStack(spacing: 8) {
-                    PrimaryButton("Ask a question") { state.view = .prompt }
-                    SecondaryButton("Send by email") { state.view = .mail }
-                }
+                ChooseActions(state: state, askTitle: "Ask a question") { state.view = $0 }
             }
             .padding(.leading, 98)
             .padding(.trailing, 18)
@@ -1252,7 +1256,7 @@ struct MailView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Text("New email").font(.system(size: 12, weight: .semibold))
-                    if let name = state.droppedFile?.name {
+                    if let name = state.droppedFile?.label {
                         Text(String(format: String(localized: "mail.with %@"), name))
                             .font(.system(size: 12)).foregroundColor(Color(hex: "#8E939C"))
                             .lineLimit(1).truncationMode(.middle)
@@ -1330,11 +1334,11 @@ struct MailView: View {
             statusMsg = ""
             let recipient = to
             let msgBody  = bodyText
-            let fileURL  = state.droppedFile?.url
+            let files    = state.droppedFile?.toSend() ?? []
             Task {
                 let ok = await sendViaResend(apiKey: apiKey, from: fromAddr,
                                               to: recipient, subject: subj,
-                                              body: msgBody, fileURL: fileURL)
+                                              body: msgBody, files: files)
                 await MainActor.run {
                     isSending = false
                     if ok { onSuccess(recipient: recipient) }
@@ -1351,7 +1355,7 @@ struct MailView: View {
     }
 
     private func sendViaResend(apiKey: String, from: String, to: String,
-                                subject: String, body: String, fileURL: URL?) async -> Bool {
+                                subject: String, body: String, files: [URL]) async -> Bool {
         guard let url = URL(string: "https://api.resend.com/emails") else { return false }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -1364,12 +1368,12 @@ struct MailView: View {
             "subject": subject,
             "text": body.isEmpty ? " " : body
         ]
-        if let fileURL, let data = try? Data(contentsOf: fileURL) {
-            payload["attachments"] = [[
-                "filename": fileURL.lastPathComponent,
-                "content": data.base64EncodedString()
-            ]]
+        let attachments = files.compactMap { file in
+            (try? Data(contentsOf: file)).map {
+                ["filename": file.lastPathComponent, "content": $0.base64EncodedString()]
+            }
         }
+        if !attachments.isEmpty { payload["attachments"] = attachments }
         guard let httpBody = try? JSONSerialization.data(withJSONObject: payload) else { return false }
         request.httpBody = httpBody
         guard let (_, response) = try? await URLSession.shared.data(for: request) else { return false }
@@ -1387,8 +1391,7 @@ struct MailView: View {
             return
         }
         var items: [Any] = [bodyText.isEmpty ? " " : bodyText]
-        if let url = state.droppedFile?.url,
-           FileManager.default.fileExists(atPath: url.path) {
+        for url in state.droppedFile?.toSend() ?? [] where FileManager.default.fileExists(atPath: url.path) {
             items.append(url)
         }
         service.recipients = [to]
@@ -1405,14 +1408,10 @@ struct MailView: View {
         let bodyExpr = bodyLines.map { "\"\(asEscape($0))\"" }.joined(separator: " & linefeed & ")
             + " & return & return"
 
-        let attachBlock: String
-        if let url = state.droppedFile?.url,
-           FileManager.default.fileExists(atPath: url.path) {
-            let escapedPath = asEscape(url.path)
-            attachBlock = "make new attachment with properties {file name:(POSIX file \"\(escapedPath)\")} at after the last paragraph of content"
-        } else {
-            attachBlock = ""
-        }
+        let attachBlock = (state.droppedFile?.toSend() ?? [])
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+            .map { "make new attachment with properties {file name:(POSIX file \"\(asEscape($0.path))\")} at after the last paragraph of content" }
+            .joined(separator: "\n                ")
 
         let script = """
         tell application "Mail"

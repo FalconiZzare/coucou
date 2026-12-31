@@ -4,6 +4,8 @@ mod agent_hooks;
 mod agents;
 mod agy_approvals;
 mod agy_rules;
+mod brain;
+mod clips;
 mod chat;
 mod claude;
 mod claude_code;
@@ -27,6 +29,7 @@ mod log;
 mod mail;
 mod net;
 mod notes;
+mod phone_memory;
 mod openai_compat;
 mod phone_link;
 mod pipe;
@@ -115,6 +118,7 @@ fn save_settings(app: AppHandle, shared: State<Shared>, settings: Settings) {
         settings.desktop_mochi = current.desktop_mochi.clone();
         // Same for the phone link: only its own commands turn it on or off.
         settings.phone_link = current.phone_link;
+        settings.brain_wake = current.brain_wake;
         settings.phone_chat = current.phone_chat;
         settings.phone_details = current.phone_details;
         settings.phone_answers = current.phone_answers;
@@ -122,6 +126,7 @@ fn save_settings(app: AppHandle, shared: State<Shared>, settings: Settings) {
         settings.phone_usage = current.phone_usage;
         settings.phone_recap = current.phone_recap;
         settings.phone_launch = current.phone_launch;
+        settings.phone_memory = current.phone_memory;
         settings.phone_services = current.phone_services.clone();
         settings.phone_relay = current.phone_relay;
         settings.phone_relay_url = current.phone_relay_url.clone();
@@ -677,6 +682,127 @@ fn secret_present(key: String) -> bool {
     secrets::present(&key)
 }
 
+/// coucou-brain (brain.rs): installed or not, and what it needs.
+#[tauri::command]
+async fn brain_status() -> brain::Status {
+    tauri::async_runtime::spawn_blocking(brain::status).await.unwrap_or_default()
+}
+
+/// Installs or updates coucou-brain with npm, on the user's click.
+#[tauri::command]
+async fn brain_install(app: AppHandle) -> Result<brain::Status, String> {
+    let st = brain::install().await?;
+    brain::start(app);
+    Ok(st)
+}
+
+/// Runs `brain <args>` and returns its stdout (JSON for `--json` commands).
+#[tauri::command]
+async fn brain_run(args: Vec<String>, stdin: Option<String>) -> Result<String, String> {
+    brain::run(args, stdin).await
+}
+
+/// Memory → Copies (clips.rs): what the page shows.
+#[tauri::command]
+fn clips_view() -> clips::View {
+    clips::view()
+}
+
+#[tauri::command]
+fn clips_set_watch(on: bool) -> Result<(), String> {
+    clips::set_watching(on)
+}
+
+#[tauri::command]
+fn clips_keep(id: String) {
+    clips::keep(&id);
+}
+
+/// Keeps what's on the clipboard now; false when it holds no text.
+#[tauri::command]
+fn clips_keep_now() -> bool {
+    clips::keep_clipboard()
+}
+
+#[tauri::command]
+fn clips_remove(id: String) {
+    clips::remove(&id);
+}
+
+#[tauri::command]
+fn clips_copy(text: String) -> bool {
+    clips::copy(&text)
+}
+
+/// Claude sums a kept text up ("summary") or corrects it ("correction").
+#[tauri::command]
+async fn clips_rework(id: String, kind: String) -> Result<(), String> {
+    clips::rework(id, kind).await
+}
+
+#[tauri::command]
+fn clips_apply_correction(id: String) {
+    clips::apply_correction(&id);
+}
+
+#[tauri::command]
+fn clips_drop_correction(id: String) {
+    clips::drop_correction(&id);
+}
+
+/// A Mochi's result (Markdown in the memory folder).
+#[tauri::command]
+fn brain_read(path: String) -> Result<String, String> {
+    brain::read(&path)
+}
+
+/// Keeps (or forgets, when empty) the Mochis' API key or the Cloud token in the keystore.
+#[tauri::command]
+fn brain_set_secret(which: String, value: String) -> Result<(), String> {
+    brain::set_secret(&which, &value)
+}
+
+/// The Stop button: ends the digest running now (the switch stays as it is).
+#[tauri::command]
+fn brain_stop_digest() -> usize {
+    brain::stop_all()
+}
+
+/// Coucou wakes brain or not (Memory's settings).
+#[tauri::command]
+fn brain_set_wake(app: AppHandle, shared: State<Shared>, on: bool) -> Result<(), String> {
+    let settings = {
+        let mut current = shared.settings.lock().unwrap();
+        current.brain_wake = on;
+        current.clone()
+    };
+    settings::save(&settings).map_err(|e| e.to_string())?;
+    if on {
+        brain::start(app);
+    } else {
+        // The switch also ends a digest already running.
+        brain::stop_all();
+    }
+    Ok(())
+}
+
+/// Node.js is missing: winget installs it (its own window asks the user), else its download page.
+#[tauri::command]
+fn brain_get_node() {
+    #[cfg(windows)]
+    {
+        if platform::find_on_path("winget").is_some() {
+            let spawned = std::process::Command::new("cmd")
+                .args(["/C", "start", "Node.js", "winget", "install", "--id", "OpenJS.NodeJS.LTS", "-e", "--source", "winget"])
+                .spawn();
+            if spawned.is_ok() {
+                return;
+            }
+        }
+    }
+    platform::open_url("https://nodejs.org/en/download");
+}
+
 /// Whether Claude can answer: an API key, or else the user's own Claude Code.
 #[tauri::command]
 fn claude_ready() -> bool {
@@ -967,6 +1093,22 @@ pub fn run() {
         .manage(recap::load())
         .invoke_handler(tauri::generate_handler![
             boot,
+            brain_status,
+            brain_install,
+            brain_run,
+            brain_set_secret,
+            brain_set_wake,
+            brain_get_node,
+            brain_read,
+            clips_view,
+            clips_set_watch,
+            clips_keep,
+            clips_keep_now,
+            clips_remove,
+            clips_copy,
+            clips_rework,
+            clips_apply_correction,
+            clips_drop_correction,
             mail::mail_refresh,
             mail::mail_more,
             mail::mail_search,
@@ -1027,6 +1169,7 @@ pub fn run() {
             local_set_key,
             chat_reset,
             ingest_file,
+            brain_stop_digest,
             secret_present,
             claude_ready,
             subscription_status,
@@ -1058,6 +1201,8 @@ pub fn run() {
             phone_link::phone_usage_set_enabled,
             phone_link::phone_recap_status,
             phone_link::phone_recap_set_enabled,
+            phone_link::phone_memory_status,
+            phone_link::phone_memory_set_enabled,
             phone_link::phone_launch_status,
             phone_link::phone_launch_set_enabled,
             phone_link::phone_link_publish_projects,
@@ -1200,6 +1345,8 @@ pub fn run() {
             hooks::ensure_hook_exe(&handle);
             pipe::start(handle.clone());
             phone_link::start_if_enabled(&handle);
+            brain::start(handle.clone());
+            clips::start(handle.clone());
             integrations::start(handle.clone());
             mail::start(handle.clone());
             spotify::sync(&handle, &loaded.active_integrations);
@@ -1226,6 +1373,8 @@ pub fn run() {
             // Withdraw the phone link's announcement on the local network before the process ends.
             if let tauri::RunEvent::Exit = event {
                 phone_link::stop_on_exit(app);
+                // A digest started by Coucou ends with it: it spends the user's Claude limit.
+                brain::stop_all();
                 notes::shutdown(app);
                 // GOWA started by Coucou stops with it; the conversations were only in memory.
                 whatsapp::shutdown();

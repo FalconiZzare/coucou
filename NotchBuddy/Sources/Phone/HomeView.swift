@@ -15,6 +15,10 @@ struct HomeView: View {
     @AppStorage("onboardingDone") private var onboardingDone = false
     @Environment(\.requestReview) private var requestReview
 
+    private var pairingTitle: String {
+        "Pair with \(PCLink.shared.pendingPairing?.pairing.name ?? "this PC")?"
+    }
+
     var body: some View {
         TabView(selection: $tab) {
             Tab("Agents", systemImage: "sparkles", value: CoucouTab.agents) {
@@ -33,10 +37,9 @@ struct HomeView: View {
                 SearchTab(link: link)
             }
         }
-        // The demo says so, with a way out, on every tab.
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if link.isDemo { DemoBar(link: link) }
-        }
+        // The demo says so, with a way out, on every tab: right above the tab bar, where
+        // Music keeps its player (iOS 26.1), at the top before.
+        .modifier(DemoPlacement(link: link))
         // A good moment (ReviewPolicy): Apple's own review request, a moment after the decision.
         .onChange(of: link.askForAppReview) { _, ask in
             guard ask else { return }
@@ -48,7 +51,16 @@ struct HomeView: View {
         }
         // A widget tile was tapped: open that Mochi.
         .onOpenURL { url in
+            // coucou://pair?… : the QR code of a Windows or Linux PC, scanned with the camera.
+            if PCLink.shared.offer(url) { return }
             if let id = SharedSession.sessionId(from: url) { open(id) }
+        }
+        .alert(pairingTitle, isPresented: Binding(get: { PCLink.shared.pendingPairing != nil },
+                                                  set: { if !$0 { PCLink.shared.pendingPairing = nil } })) {
+            Button("Pair") { PCLink.shared.confirmPairing() }
+            Button("Cancel", role: .cancel) { PCLink.shared.pendingPairing = nil }
+        } message: {
+            Text("Botan will show this PC's agents and let you answer their requests, over your Wi-Fi.")
         }
         // A notification, Siri, Spotlight or the Control Center asked for a session.
         .onChange(of: link.openPillId) { _, id in
@@ -468,14 +480,6 @@ struct NotchHeader: View {
                 }
             }
         }
-        .overlay {
-            if approved {
-                DrawnCheckmark(size: 64)
-                    .padding(14)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .transition(.scale.combined(with: .opacity))
-            }
-        }
         .animation(.spring(duration: 0.55, bounce: 0.3), value: waiting?.approvalFingerprint)
         .animation(.spring(duration: 0.5, bounce: 0.2), value: "\(headline)|\(detail ?? "")")
         .animation(.spring(duration: 0.4, bounce: 0.3), value: approved)
@@ -527,7 +531,16 @@ struct NotchHeader: View {
                 }
             }
             Spacer(minLength: 0)
-            BotanAntenna()
+            // Allowed: a small green "Allowed" takes Botan's corner for a moment, then gives it back.
+            ZStack(alignment: .trailing) {
+                if approved {
+                    AllowedBadge()
+                        .transition(.scale(scale: 0.7, anchor: .trailing).combined(with: .opacity))
+                } else {
+                    BotanAntenna()
+                        .transition(.opacity)
+                }
+            }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
@@ -539,10 +552,22 @@ struct NotchHeader: View {
         case .failed: return "Can't reach iCloud"
         default: break
         }
-        return sessions.summary ?? (sessions.isEmpty ? "Nothing yet" : "All quiet")
+        if let summary = sessions.summary { return summary }
+        // Something failed in a service (a payment, a deploy, a run): the header says so, not "All quiet".
+        let failing = failingServices
+        if let first = failing.first {
+            return failing.count == 1 ? "\(first.name) needs a look" : "\(failing.count) things need a look"
+        }
+        return sessions.isEmpty ? "Nothing yet" : "All quiet"
+    }
+
+    /// The services in error, worst first (the same ones as "Needs a look").
+    private var failingServices: [ServiceSnapshot] {
+        AttentionCard.flagged(link).filter { $0.tone == .error }
     }
 
     private var detail: String? {
+        if sessions.summary == nil, let first = failingServices.first { return first.reason }
         guard let lead = sessions.sortedByUrgency().first else { return nil }
         return "\(lead.title) · \(lead.statusText)"
     }
@@ -893,29 +918,81 @@ struct BotanAntenna: View {
     }
 }
 
-/// On top of every tab while the demo shows: sample data, and the way back to yours.
+/// Where the demo bar goes: the tab bar's accessory slot, above the tabs, from iOS 26.1;
+/// a floating bar at the top before.
+private struct DemoPlacement: ViewModifier {
+    let link: PhoneLink
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.1, *) {
+            content.tabViewBottomAccessory(isEnabled: link.isDemo) {
+                DemoAccessory(link: link)
+            }
+        } else {
+            content.safeAreaInset(edge: .top, spacing: 0) {
+                if link.isDemo {
+                    DemoBar(link: link, compact: false)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .glassPill(Capsule(), tint: .botan)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 4)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+        }
+    }
+}
+
+/// In the accessory slot: the whole line above the tabs, a short one beside them when they shrink.
+@available(iOS 26.0, *)
+private struct DemoAccessory: View {
+    let link: PhoneLink
+    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+
+    var body: some View {
+        DemoBar(link: link, compact: placement == .inline)
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
+    }
+}
+
+/// While the demo shows, on every tab: it's sample data, and the way back to yours.
 struct DemoBar: View {
     let link: PhoneLink
+    var compact = false
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "sparkles").foregroundStyle(Color.botan)
-            Text("Demo · sample agents and services")
-                .font(.footnote.weight(.semibold))
-                .lineLimit(1)
+            Image(systemName: "sparkles")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Color.botan)
+                .symbolEffect(.pulse, options: .repeating)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Demo mode")
+                    .font(.subheadline.weight(.bold))
+                if !compact {
+                    Text("Sample agents, nothing is sent")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
             Spacer(minLength: 8)
-            Button("Leave") {
+            Button {
                 withAnimation { Demo.stop(link) }
                 Haptics.impact()
+            } label: {
+                Text(compact ? "Exit" : "Exit demo")
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.botan, in: Capsule())
             }
-            .font(.footnote.weight(.semibold))
-            .tint(Color.botan)
+            .buttonStyle(PressableButtonStyle())
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .glassPill(Capsule())
-        .padding(.horizontal, 16)
-        .padding(.bottom, 4)
-        .transition(.move(edge: .top).combined(with: .opacity))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Demo mode, sample agents")
     }
 }
